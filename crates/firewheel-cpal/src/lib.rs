@@ -606,7 +606,12 @@ impl CpalStream {
                             Some(BUILD_STREAM_TIMEOUT),
                         )
                     },)*
-                    _ => unreachable!(),
+                    // A format with no arm here (DSD, or one cpal grows later) is the device's
+                    // answer, not a bug of the caller's: an error that names it.
+                    other => Err(cpal::Error::with_message(
+                        cpal::ErrorKind::UnsupportedConfig,
+                        format!("firewheel-cpal has no stream for sample format {other:?}"),
+                    )),
                 }
             }
         }
@@ -646,7 +651,9 @@ impl CpalStream {
                 (SampleFormat::U16, u16),
                 (SampleFormat::U32, u32),
                 (SampleFormat::U64, u64),
-                (SampleFormat::F64, f64)
+                (SampleFormat::F64, f64),
+                (SampleFormat::I24, cpal::I24),
+                (SampleFormat::U24, cpal::U24)
             )
         }
         .map_err(StartStreamError::BuildStreamError)?;
@@ -956,7 +963,12 @@ fn start_input_stream(
                         Some(BUILD_STREAM_TIMEOUT),
                     )
                 },)*
-                _ => unreachable!(),
+                // A format with no arm here (DSD, or one cpal grows later) is the device's
+                    // answer, not a bug of the caller's: an error that names it.
+                    other => Err(cpal::Error::with_message(
+                        cpal::ErrorKind::UnsupportedConfig,
+                        format!("firewheel-cpal has no stream for sample format {other:?}"),
+                    )),
             }
         }
     }
@@ -996,7 +1008,9 @@ fn start_input_stream(
             (SampleFormat::U16, u16),
             (SampleFormat::U32, u32),
             (SampleFormat::U64, u64),
-            (SampleFormat::F64, f64)
+            (SampleFormat::F64, f64),
+            (SampleFormat::I24, cpal::I24),
+            (SampleFormat::U24, cpal::U24)
         )
     };
 
