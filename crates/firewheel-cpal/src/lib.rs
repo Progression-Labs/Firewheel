@@ -34,7 +34,12 @@ const DEFAULT_MAX_BLOCK_FRAMES: u32 = 1024;
 /// How long a device gets to open and start before it is given up. Some never do: a USB
 /// microphone whose capture is stuck is listed, takes a stream, and never starts it, and cpal's
 /// PulseAudio host waits for that start for ever.
-pub const START_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// It buys the slow ones that do start: a Bluetooth headset or a suspended USB device can take
+/// seconds. It costs a dead device's stream this much silence, since the stream has no sound until
+/// all of its devices are open: 5.01 s measured with a microphone that never starts, on a stand-in
+/// PulseAudio server. bevy_seedling pays it once a run, as it remembers the device.
+pub const START_TIMEOUT: Duration = Duration::from_secs(5);
 const UNDERRUN_LOG_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// The configuration of an output audio stream in the CPAL backend.
@@ -516,8 +521,8 @@ impl OpenCpalStream {
             let started = {
                 let (config, errors) = (input_config.clone(), err_to_cx_tx.clone());
                 let output_sample_rate = out_stream_config.sample_rate;
-                within(START_TIMEOUT, move |name| {
-                    start_input_stream(&config, output_sample_rate, errors, name)
+                within(START_TIMEOUT, move |attempt| {
+                    start_input_stream(&config, output_sample_rate, errors, attempt)
                 })
             };
             input_stream = match started {
@@ -584,6 +589,7 @@ impl OpenCpalStream {
             let errors = err_to_cx_tx.clone();
             let running = Arc::clone(&output_stream_running);
             let format = default_config.sample_format();
+            let build_timeout = build_timeout(host.id());
             #[cfg(any(
                 target_os = "linux",
                 target_os = "freebsd",
@@ -596,8 +602,8 @@ impl OpenCpalStream {
                 "Starting output audio stream with device \"{:?}\" with configuration {:?} (native sample format: {:?})",
                 &stream_info.out_device_id, &out_stream_config, format,
             );
-            within(START_TIMEOUT, move |name| {
-                *name.lock().unwrap() = device_name(&out_device);
+            within(START_TIMEOUT, move |attempt| {
+                attempt.on(Side::Output, device_name(&out_device), out_device.id().ok())?;
                 start_output_stream(
                     &out_device,
                     out_stream_config,
@@ -610,6 +616,7 @@ impl OpenCpalStream {
                     },
                     running,
                     errors,
+                    build_timeout,
                     #[cfg(any(
                         target_os = "linux",
                         target_os = "freebsd",
@@ -689,43 +696,130 @@ impl OpenCpalStream {
     }
 }
 
-/// Run `start` on a thread of its own and wait for it no longer than `timeout`. `start` leaves the
-/// name of the device it is on in its argument, for the error of one that is not heard from.
+/// Run `start` on a thread of its own and wait for it no longer than `timeout`. `start` says which
+/// device it is on with [`Attempt::on`], for the error of one that is not heard from.
 ///
 /// A device that starts after it was given up is closed by the thread that opened it. One that
-/// never does keeps that thread, waiting.
+/// never does keeps that thread, waiting: until it ends, the device is not opened again (see
+/// [`retry_unanswered`]), so trying it again and again leaves one thread and one stream of the
+/// sound server's, not one for each try.
 fn within<T: Send + 'static>(
     timeout: Duration,
-    start: impl FnOnce(&Mutex<Option<String>>) -> Result<T, StartStreamError> + Send + 'static,
+    start: impl FnOnce(&Attempt) -> Result<T, StartStreamError> + Send + 'static,
 ) -> Result<T, (Option<String>, StartStreamError)> {
-    let name = Arc::new(Mutex::new(None));
+    let attempt = Attempt(Arc::default());
 
     // There is one thread on the web, and its audio API does not wait.
     #[cfg(target_arch = "wasm32")]
     let started = {
         let _ = timeout;
-        Some(start(&name))
+        Some(start(&attempt))
     };
     #[cfg(not(target_arch = "wasm32"))]
     let started = {
         let (tx, rx) = mpsc::channel();
-        let name = Arc::clone(&name);
+        let ours = Attempt(Arc::clone(&attempt.0));
         std::thread::spawn(move || {
-            let _ = tx.send(start(&name));
+            // Ends the attempt when it is dropped, a panic included.
+            let running = Running(ours);
+            let started = start(&running.0);
+            drop(running);
+            let _ = tx.send(started);
         });
         match rx.recv_timeout(timeout) {
             Ok(started) => Some(started),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                attempt.give_up();
+                None
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(StartStreamError::StartPanicked)),
         }
     };
 
     started
         .unwrap_or(Err(StartStreamError::NotAnswering(timeout)))
-        .map_err(|error| {
-            let device = name.lock().ok().and_then(|name| name.clone());
-            (device, error)
-        })
+        .map_err(|error| (attempt.0.lock().unwrap().name.clone(), error))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Output,
+    Input,
+}
+
+/// One try at opening a device.
+struct Attempt(Arc<Mutex<Tried>>);
+
+#[derive(Default)]
+struct Tried {
+    name: Option<String>,
+    device: Option<(Side, DeviceId)>,
+    /// Its thread has ended.
+    ended: bool,
+}
+
+/// The attempts given up whose threads still wait for their device.
+static UNANSWERED: Mutex<Vec<Arc<Mutex<Tried>>>> = Mutex::new(Vec::new());
+
+impl Attempt {
+    /// This attempt opens `device`. An error if an earlier one still waits for it.
+    fn on(
+        &self,
+        side: Side,
+        name: Option<String>,
+        device: Option<DeviceId>,
+    ) -> Result<(), StartStreamError> {
+        let device = device.map(|device| (side, device));
+        {
+            let mut tried = self.0.lock().unwrap();
+            tried.name = name;
+            tried.device = device.clone();
+        }
+        let waits = |earlier: &Arc<Mutex<Tried>>| {
+            !Arc::ptr_eq(earlier, &self.0) && earlier.lock().unwrap().device == device
+        };
+        if device.is_some() && UNANSWERED.lock().unwrap().iter().any(waits) {
+            return Err(StartStreamError::NotAnswering(START_TIMEOUT));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn give_up(&self) {
+        let mut unanswered = UNANSWERED.lock().unwrap();
+        if !self.0.lock().unwrap().ended {
+            unanswered.push(Arc::clone(&self.0));
+        }
+    }
+}
+
+/// An attempt whose thread runs.
+#[cfg(not(target_arch = "wasm32"))]
+struct Running(Attempt);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let ours = &self.0.0;
+        let mut unanswered = UNANSWERED.lock().unwrap();
+        ours.lock().unwrap().ended = true;
+        unanswered.retain(|attempt| !Arc::ptr_eq(attempt, ours));
+    }
+}
+
+/// Lets the devices that did not answer be opened again, though an earlier attempt at one still
+/// waits: for when someone asks for them, since a device plugged out and in again answers a new
+/// stream and never the old one. Each such device that still does not answer keeps one more
+/// thread.
+pub fn retry_unanswered() {
+    UNANSWERED.lock().unwrap().clear();
+}
+
+/// The limit cpal is given for building a stream on `host`. Its PulseAudio host keeps to one by
+/// leaving the build behind on a thread of its own, where [`within`] cannot see that it still
+/// waits, so there [`within`] is the only limit.
+fn build_timeout(host: HostId) -> Option<Duration> {
+    (host.name() != "PulseAudio").then_some(START_TIMEOUT)
 }
 
 /// The name a person knows `device` by.
@@ -743,6 +837,7 @@ fn start_output_stream(
     mut callback: WaitingOutput,
     output_stream_running: Arc<AtomicBool>,
     err_to_cx_tx: mpsc::Sender<IoStreamError>,
+    build_timeout: Option<Duration>,
     #[cfg(any(
         target_os = "linux",
         target_os = "freebsd",
@@ -785,7 +880,7 @@ fn start_output_stream(
                             ))]
                             is_alsa
                         ),
-                        Some(START_TIMEOUT),
+                        build_timeout,
                     )
                 },)*
                 // A format with no arm here (DSD, or one cpal grows later) is the device's
@@ -820,7 +915,7 @@ fn start_output_stream(
                 ))]
                 is_alsa,
             ),
-            Some(START_TIMEOUT),
+            build_timeout,
         )
     } else {
         build_output_streams!(
@@ -940,7 +1035,7 @@ fn start_input_stream(
     config: &CpalInputConfig,
     output_sample_rate: cpal::SampleRate,
     err_to_cx_tx: mpsc::Sender<IoStreamError>,
-    name: &Mutex<Option<String>>,
+    attempt: &Attempt,
 ) -> Result<StartInputStreamResult, StartStreamError> {
     let host = if let Some(host_id) = config.host {
         match cpal::host_from_id(host_id) {
@@ -994,7 +1089,7 @@ fn start_input_stream(
         }
     }
     let in_device = in_device.unwrap();
-    *name.lock().unwrap() = device_name(&in_device);
+    let build_timeout = build_timeout(host.id());
 
     let in_device_id = match in_device.id() {
         Ok(id) => Some(id),
@@ -1006,6 +1101,7 @@ fn start_input_stream(
             None
         }
     };
+    attempt.on(Side::Input, device_name(&in_device), in_device_id.clone())?;
 
     let default_config = in_device
         .default_input_config()
@@ -1127,7 +1223,7 @@ fn start_input_stream(
                             ))]
                             is_alsa
                         ),
-                        Some(START_TIMEOUT),
+                        build_timeout,
                     )
                 },)*
                 // A format with no arm here (DSD, or one cpal grows later) is the device's
@@ -1162,7 +1258,7 @@ fn start_input_stream(
                 ))]
                 is_alsa,
             ),
-            Some(START_TIMEOUT),
+            build_timeout,
         )
     } else {
         build_input_stream!(
@@ -1654,8 +1750,8 @@ mod tests {
         let (start, started) = mpsc::channel::<()>();
         let (closed_tx, closed) = mpsc::channel();
         let began = std::time::Instant::now();
-        let result = within(timeout, move |name| {
-            *name.lock().unwrap() = Some("Webcam".to_string());
+        let result = within(timeout, move |attempt| {
+            attempt.on(Side::Input, Some("Webcam".to_string()), None)?;
             started.recv().unwrap();
             Ok(Stream(closed_tx))
         });
@@ -1670,13 +1766,73 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "audio input device Webcam: it did not start within 2 s"
+            "audio input device Webcam: it did not start within 5 s"
         );
 
         start.send(()).unwrap();
         closed
             .recv_timeout(Duration::from_secs(10))
             .expect("the late stream is closed");
+    }
+
+    /// Asserts that trying a device again while an earlier attempt still waits for it opens
+    /// nothing more, however often, and that it is opened again once that attempt has ended or
+    /// someone asks.
+    #[test]
+    fn a_device_that_still_does_not_answer_is_not_opened_again() {
+        use std::sync::atomic::AtomicUsize;
+
+        let device = |name| DeviceId::new(cpal::ALL_HOSTS[0], name);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (stuck, gate) = {
+            let (tx, rx) = mpsc::channel::<()>();
+            (tx, Arc::new(Mutex::new(rx)))
+        };
+        // Its thread is waited for here, so that the end of one is seen.
+        let (ended_tx, ended) = mpsc::channel();
+        let open = |side, name, timeout| {
+            let (opened, gate, ended) = (opened.clone(), gate.clone(), ended_tx.clone());
+            let result = within(timeout, move |attempt| {
+                attempt.on(side, Some("Webcam".to_string()), Some(device(name)))?;
+                opened.fetch_add(1, Ordering::Relaxed);
+                let _ = gate.lock().unwrap().recv();
+                let _ = ended.send(());
+                Ok(())
+            });
+            assert!(!matches!(&result, Err((name, _)) if name.as_deref() != Some("Webcam")));
+            result.map_err(|(_, error)| error)
+        };
+        let (short, long) = (Duration::from_millis(50), Duration::from_secs(60));
+        let refused = |result| matches!(result, Err(StartStreamError::NotAnswering(_)));
+
+        assert!(refused(open(Side::Input, "stuck webcam", short)));
+        for _ in 0..100 {
+            assert!(refused(open(Side::Input, "stuck webcam", long)));
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 1, "one attempt waits");
+
+        // The one that waited ends: the device is opened again.
+        stuck.send(()).unwrap();
+        ended.recv_timeout(long).unwrap();
+        while UNANSWERED.lock().unwrap().iter().any(|attempt| {
+            attempt.lock().unwrap().device == Some((Side::Input, device("stuck webcam")))
+        }) {
+            std::thread::yield_now();
+        }
+        stuck.send(()).unwrap();
+        assert!(open(Side::Input, "stuck webcam", long).is_ok());
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+
+        // Someone asks while it waits again.
+        assert!(refused(open(Side::Input, "stuck webcam", short)));
+        retry_unanswered();
+        assert!(refused(open(Side::Input, "stuck webcam", short)));
+        assert_eq!(opened.load(Ordering::Relaxed), 4);
+
+        // Another device, and the same one's other side, are not it.
+        drop(stuck);
+        assert!(open(Side::Input, "headset", long).is_ok());
+        assert!(open(Side::Output, "stuck webcam", long).is_ok());
     }
 
     /// Asserts that a device that answers in time is what it answered, an error included.
