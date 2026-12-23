@@ -1,6 +1,6 @@
 use core::{fmt::Debug, num::NonZeroU32, time::Duration};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -31,7 +31,10 @@ use tracing::{error, info, warn};
 /// 1024 samples is a latency of about 23 milliseconds, which should
 /// be good enough for most games.
 const DEFAULT_MAX_BLOCK_FRAMES: u32 = 1024;
-const BUILD_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a device gets to open and start before it is given up. Some never do: a USB
+/// microphone whose capture is stuck is listed, takes a stream, and never starts it, and cpal's
+/// PulseAudio host waits for that start for ever.
+pub const START_TIMEOUT: Duration = Duration::from_secs(2);
 const UNDERRUN_LOG_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// The configuration of an output audio stream in the CPAL backend.
@@ -339,15 +342,31 @@ pub struct CpalStream {
     output_stream_running: Arc<AtomicBool>,
 }
 
-impl CpalStream {
-    /// Create a new audio stream with the given [`FirewheelContext`].
-    pub fn new(cx: &mut FirewheelContext, config: CpalConfig) -> Result<Self, StartStreamError> {
+/// A CPAL stream whose devices are open and running, waiting for its [`FirewheelProcessor`]: it
+/// plays silence until [`OpenCpalStream::activate`].
+///
+/// Opening is the part that waits on the devices and needs no [`FirewheelContext`], so it can be
+/// done on a thread of its own.
+pub struct OpenCpalStream {
+    out_stream_handle: cpal::Stream,
+    in_stream_handle: Option<cpal::Stream>,
+    input_stream_cons: Option<fixed_resample::ResamplingCons<f32>>,
+    /// Hands the output its callback, once there is a processor for it.
+    to_output: mpsc::SyncSender<OutputCallback>,
+    err_to_cx_tx: mpsc::Sender<IoStreamError>,
+    from_err_rx: mpsc::Receiver<IoStreamError>,
+    stream_info: CpalStreamInfo,
+    input_stream_running: Option<Arc<AtomicBool>>,
+    output_stream_running: Arc<AtomicBool>,
+}
+
+impl OpenCpalStream {
+    /// Open and start the devices `config` names. A device that has not started after
+    /// [`START_TIMEOUT`] is given up: the output is an error, and so is the input with
+    /// [`CpalInputConfig::fail_on_no_input`] (without it the stream has no input).
+    pub fn open(config: CpalConfig) -> Result<Self, StartStreamError> {
         #[cfg(any(feature = "log", feature = "tracing"))]
         info!("Attempting to start CPAL audio stream...");
-
-        if cx.is_active() {
-            return Err(StartStreamError::AlreadyActive);
-        }
 
         let host = if let Some(host_id) = config.output.host {
             match cpal::host_from_id(host_id) {
@@ -494,11 +513,28 @@ impl CpalStream {
 
         let mut input_stream = StartInputStreamResult::NotStarted;
         if let Some(input_config) = &config.input {
-            input_stream = start_input_stream(
-                input_config,
-                out_stream_config.sample_rate,
-                err_to_cx_tx.clone(),
-            )?;
+            let started = {
+                let (config, errors) = (input_config.clone(), err_to_cx_tx.clone());
+                let output_sample_rate = out_stream_config.sample_rate;
+                within(START_TIMEOUT, move |name| {
+                    start_input_stream(&config, output_sample_rate, errors, name)
+                })
+            };
+            input_stream = match started {
+                Ok(input_stream) => input_stream,
+                Err((device, error)) => {
+                    let error = StartStreamError::Input {
+                        device,
+                        error: Box::new(error),
+                    };
+                    if input_config.fail_on_no_input {
+                        return Err(error);
+                    }
+                    #[cfg(any(feature = "log", feature = "tracing"))]
+                    error!("The input stream will not be started. {error}");
+                    StartInputStreamResult::NotStarted
+                }
+            };
         }
 
         let (
@@ -530,106 +566,50 @@ impl CpalStream {
             (None, None, 0, None, 0.0, None)
         };
 
-        let activate_info = ActivateInfo {
+        let stream_info = CpalStreamInfo {
             sample_rate: NonZeroU32::new(out_stream_config.sample_rate).unwrap(),
             max_block_frames: NonZeroU32::new(max_block_frames as u32).unwrap(),
             num_stream_in_channels,
             num_stream_out_channels: num_out_channels as u32,
             input_to_output_latency_seconds,
+            out_device_id,
+            in_device_id,
         };
 
-        let processor = cx.activate(activate_info)?;
-
         let output_stream_running = Arc::new(AtomicBool::new(true));
+        // A bounded channel: taking from it neither allocates nor frees on the audio thread.
+        let (to_output, from_opener) = mpsc::sync_channel(1);
 
-        let mut callback = OutputCallback::new(
-            num_out_channels,
-            max_block_frames,
-            out_stream_config.sample_rate,
-            processor,
-            input_stream_cons,
-            err_to_cx_tx.clone(),
-            input_stream_running.as_ref().map(Arc::clone),
-            Arc::clone(&output_stream_running),
-        );
-
-        let out_sample_format = default_config.sample_format();
-
-        #[cfg(any(feature = "log", feature = "tracing"))]
-        info!(
-            "Starting output audio stream with device \"{:?}\" with configuration {:?} (native sample format: {:?})",
-            &out_device_id, &out_stream_config, out_sample_format,
-        );
-
-        let scratch_capacity = max_block_frames * num_out_channels;
-
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd"
-        ))]
-        let is_alsa = host.id() == HostId::Alsa;
-
-        macro_rules! build_output_streams {
-            ($sample_format:expr, $(($format:path, $primitive_type:ty)),*) => {
-                match $sample_format {
-                    $($format => {
-                        let mut scratch = scratch_vec(scratch_capacity);
-
-                        out_device.build_output_stream(
-                            out_stream_config,
-                            move |output: &mut [$primitive_type], info: &cpal::OutputCallbackInfo| {
-                                for out_chunk in output.chunks_mut(scratch_capacity) {
-                                    let buf = &mut scratch[..out_chunk.len()];
-
-                                    callback.callback(buf, info);
-
-                                    for (o, &f) in out_chunk.iter_mut().zip(buf.iter()) {
-                                        // TODO: Add dithering option for better quality?
-                                        *o = <$primitive_type as cpal::FromSample<f32>>::from_sample_(f);
-                                    }
-                                }
-                            },
-                            err_callback(
-                                false,
-                                output_stream_running.clone(),
-                                err_to_cx_tx.clone(),
-                                #[cfg(any(
-                                    target_os = "linux",
-                                    target_os = "freebsd",
-                                    target_os = "dragonfly",
-                                    target_os = "netbsd"
-                                ))]
-                                is_alsa
-                            ),
-                            Some(BUILD_STREAM_TIMEOUT),
-                        )
-                    },)*
-                    // A format with no arm here (DSD, or one cpal grows later) is the device's
-                    // answer, not a bug of the caller's: an error that names it.
-                    other => Err(cpal::Error::with_message(
-                        cpal::ErrorKind::UnsupportedConfig,
-                        format!("firewheel-cpal has no stream for sample format {other:?}"),
-                    )),
-                }
-            }
-        }
-
-        // The cpal ASIO backend requires the callback buffer type to match the
-        // driver's native format (unlike WASAPI, which converts internally).
-        // For non-f32 formats, render into an f32 scratch buffer and convert
-        // on the way out. The f32 path stays a direct passthrough.
-        let out_stream_handle = if let SampleFormat::F32 = out_sample_format {
-            out_device.build_output_stream(
-                out_stream_config,
-                move |output: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                    callback.callback(output, info);
-                },
-                err_callback(
-                    false,
-                    output_stream_running.clone(),
-                    err_to_cx_tx.clone(),
+        let out_stream_handle = {
+            let errors = err_to_cx_tx.clone();
+            let running = Arc::clone(&output_stream_running);
+            let format = default_config.sample_format();
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd"
+            ))]
+            let is_alsa = host.id() == HostId::Alsa;
+            #[cfg(any(feature = "log", feature = "tracing"))]
+            info!(
+                "Starting output audio stream with device \"{:?}\" with configuration {:?} (native sample format: {:?})",
+                &stream_info.out_device_id, &out_stream_config, format,
+            );
+            within(START_TIMEOUT, move |name| {
+                *name.lock().unwrap() = device_name(&out_device);
+                start_output_stream(
+                    &out_device,
+                    out_stream_config,
+                    format,
+                    max_block_frames,
+                    WaitingOutput {
+                        waiting: from_opener,
+                        playing: None,
+                        output_stream_running: Arc::clone(&running),
+                    },
+                    running,
+                    errors,
                     #[cfg(any(
                         target_os = "linux",
                         target_os = "freebsd",
@@ -637,56 +617,254 @@ impl CpalStream {
                         target_os = "netbsd"
                     ))]
                     is_alsa,
-                ),
-                Some(BUILD_STREAM_TIMEOUT),
-            )
-        } else {
-            build_output_streams!(
-                out_sample_format,
-                (SampleFormat::I8, i8),
-                (SampleFormat::I16, i16),
-                (SampleFormat::I32, i32),
-                (SampleFormat::I64, i64),
-                (SampleFormat::U8, u8),
-                (SampleFormat::U16, u16),
-                (SampleFormat::U32, u32),
-                (SampleFormat::U64, u64),
-                (SampleFormat::F64, f64),
-                (SampleFormat::I24, cpal::I24),
-                (SampleFormat::U24, cpal::U24)
-            )
-        }
-        .map_err(StartStreamError::BuildStreamError)?;
-
-        if let Err(e) = out_stream_handle.play() {
-            if let cpal::ErrorKind::RealtimeDenied = e.kind() {
-                #[cfg(any(feature = "log", feature = "tracing"))]
-                warn!(
-                    "Failed to get realtime priority for output audio thread. This may increase latency and/or audio glitches"
-                );
-            } else {
-                return Err(StartStreamError::PlayStreamError(e));
-            }
-        }
-
-        let stream_info = CpalStreamInfo {
-            sample_rate: activate_info.sample_rate,
-            max_block_frames: activate_info.max_block_frames,
-            num_stream_in_channels: activate_info.num_stream_in_channels,
-            num_stream_out_channels: activate_info.num_stream_out_channels,
-            input_to_output_latency_seconds: activate_info.input_to_output_latency_seconds,
-            out_device_id,
-            in_device_id,
+                )
+            })
+            .map_err(|(device, error)| StartStreamError::Output {
+                device,
+                error: Box::new(error),
+            })?
         };
 
         Ok(Self {
-            _out_stream_handle: out_stream_handle,
-            _in_stream_handle: in_stream_handle,
+            out_stream_handle,
+            in_stream_handle,
+            input_stream_cons,
+            to_output,
+            err_to_cx_tx,
             from_err_rx,
             stream_info,
             input_stream_running,
             output_stream_running,
         })
+    }
+
+    /// Information about the open audio stream.
+    pub fn info(&self) -> &CpalStreamInfo {
+        &self.stream_info
+    }
+
+    /// Run `cx`'s graph on this stream. This waits on no device.
+    pub fn activate(self, cx: &mut FirewheelContext) -> Result<CpalStream, StartStreamError> {
+        let info = &self.stream_info;
+        let processor = cx.activate(ActivateInfo {
+            sample_rate: info.sample_rate,
+            max_block_frames: info.max_block_frames,
+            num_stream_in_channels: info.num_stream_in_channels,
+            num_stream_out_channels: info.num_stream_out_channels,
+            input_to_output_latency_seconds: info.input_to_output_latency_seconds,
+        })?;
+
+        // What the input heard before there was anyone to listen would stay ahead of the graph as
+        // latency.
+        let input_stream_cons = self.input_stream_cons.map(|mut cons| {
+            let stale = cons
+                .available_frames()
+                .saturating_sub(cons.latency_frames());
+            cons.discard_frames(stale);
+            cons
+        });
+
+        let callback = OutputCallback::new(
+            info.num_stream_out_channels as usize,
+            info.max_block_frames.get() as usize,
+            info.sample_rate.get(),
+            processor,
+            input_stream_cons,
+            self.err_to_cx_tx,
+            self.input_stream_running.clone(),
+            Arc::clone(&self.output_stream_running),
+        );
+        if self.to_output.send(callback).is_err() {
+            return Err(StartStreamError::StoppedBeforeActivation);
+        }
+
+        Ok(CpalStream {
+            _out_stream_handle: self.out_stream_handle,
+            _in_stream_handle: self.in_stream_handle,
+            from_err_rx: self.from_err_rx,
+            stream_info: self.stream_info,
+            input_stream_running: self.input_stream_running,
+            output_stream_running: self.output_stream_running,
+        })
+    }
+}
+
+/// Run `start` on a thread of its own and wait for it no longer than `timeout`. `start` leaves the
+/// name of the device it is on in its argument, for the error of one that is not heard from.
+///
+/// A device that starts after it was given up is closed by the thread that opened it. One that
+/// never does keeps that thread, waiting.
+fn within<T: Send + 'static>(
+    timeout: Duration,
+    start: impl FnOnce(&Mutex<Option<String>>) -> Result<T, StartStreamError> + Send + 'static,
+) -> Result<T, (Option<String>, StartStreamError)> {
+    let name = Arc::new(Mutex::new(None));
+
+    // There is one thread on the web, and its audio API does not wait.
+    #[cfg(target_arch = "wasm32")]
+    let started = {
+        let _ = timeout;
+        Some(start(&name))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = {
+        let (tx, rx) = mpsc::channel();
+        let name = Arc::clone(&name);
+        std::thread::spawn(move || {
+            let _ = tx.send(start(&name));
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(started) => Some(started),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(StartStreamError::StartPanicked)),
+        }
+    };
+
+    started
+        .unwrap_or(Err(StartStreamError::NotAnswering(timeout)))
+        .map_err(|error| {
+            let device = name.lock().ok().and_then(|name| name.clone());
+            (device, error)
+        })
+}
+
+/// The name a person knows `device` by.
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_string())
+}
+
+/// Build the output stream on `out_device` and play it.
+#[allow(clippy::too_many_arguments)]
+fn start_output_stream(
+    out_device: &cpal::Device,
+    out_stream_config: cpal::StreamConfig,
+    out_sample_format: SampleFormat,
+    max_block_frames: usize,
+    mut callback: WaitingOutput,
+    output_stream_running: Arc<AtomicBool>,
+    err_to_cx_tx: mpsc::Sender<IoStreamError>,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd"
+    ))]
+    is_alsa: bool,
+) -> Result<cpal::Stream, StartStreamError> {
+    let scratch_capacity = max_block_frames * out_stream_config.channels as usize;
+
+    macro_rules! build_output_streams {
+        ($sample_format:expr, $(($format:path, $primitive_type:ty)),*) => {
+            match $sample_format {
+                $($format => {
+                    let mut scratch = scratch_vec(scratch_capacity);
+
+                    out_device.build_output_stream(
+                        out_stream_config,
+                        move |output: &mut [$primitive_type], info: &cpal::OutputCallbackInfo| {
+                            for out_chunk in output.chunks_mut(scratch_capacity) {
+                                let buf = &mut scratch[..out_chunk.len()];
+
+                                callback.callback(buf, info);
+
+                                for (o, &f) in out_chunk.iter_mut().zip(buf.iter()) {
+                                    // TODO: Add dithering option for better quality?
+                                    *o = <$primitive_type as cpal::FromSample<f32>>::from_sample_(f);
+                                }
+                            }
+                        },
+                        err_callback(
+                            false,
+                            output_stream_running.clone(),
+                            err_to_cx_tx.clone(),
+                            #[cfg(any(
+                                target_os = "linux",
+                                target_os = "freebsd",
+                                target_os = "dragonfly",
+                                target_os = "netbsd"
+                            ))]
+                            is_alsa
+                        ),
+                        Some(START_TIMEOUT),
+                    )
+                },)*
+                // A format with no arm here (DSD, or one cpal grows later) is the device's
+                // answer, not a bug of the caller's: an error that names it.
+                other => Err(cpal::Error::with_message(
+                    cpal::ErrorKind::UnsupportedConfig,
+                    format!("firewheel-cpal has no stream for sample format {other:?}"),
+                )),
+            }
+        }
+    }
+
+    // The cpal ASIO backend requires the callback buffer type to match the
+    // driver's native format (unlike WASAPI, which converts internally).
+    // For non-f32 formats, render into an f32 scratch buffer and convert
+    // on the way out. The f32 path stays a direct passthrough.
+    let out_stream_handle = if let SampleFormat::F32 = out_sample_format {
+        out_device.build_output_stream(
+            out_stream_config,
+            move |output: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                callback.callback(output, info);
+            },
+            err_callback(
+                false,
+                output_stream_running.clone(),
+                err_to_cx_tx.clone(),
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "netbsd"
+                ))]
+                is_alsa,
+            ),
+            Some(START_TIMEOUT),
+        )
+    } else {
+        build_output_streams!(
+            out_sample_format,
+            (SampleFormat::I8, i8),
+            (SampleFormat::I16, i16),
+            (SampleFormat::I32, i32),
+            (SampleFormat::I64, i64),
+            (SampleFormat::U8, u8),
+            (SampleFormat::U16, u16),
+            (SampleFormat::U32, u32),
+            (SampleFormat::U64, u64),
+            (SampleFormat::F64, f64),
+            (SampleFormat::I24, cpal::I24),
+            (SampleFormat::U24, cpal::U24)
+        )
+    }
+    .map_err(StartStreamError::BuildStreamError)?;
+
+    if let Err(e) = out_stream_handle.play() {
+        if let cpal::ErrorKind::RealtimeDenied = e.kind() {
+            #[cfg(any(feature = "log", feature = "tracing"))]
+            warn!(
+                "Failed to get realtime priority for output audio thread. This may increase latency and/or audio glitches"
+            );
+        } else {
+            return Err(StartStreamError::PlayStreamError(e));
+        }
+    }
+
+    Ok(out_stream_handle)
+}
+
+impl CpalStream {
+    /// Create a new audio stream with the given [`FirewheelContext`].
+    ///
+    /// This waits for the devices, up to [`START_TIMEOUT`] each. To keep that wait off the thread
+    /// that owns the context, use [`OpenCpalStream`].
+    pub fn new(cx: &mut FirewheelContext, config: CpalConfig) -> Result<Self, StartStreamError> {
+        if cx.is_active() {
+            return Err(StartStreamError::AlreadyActive);
+        }
+
+        OpenCpalStream::open(config)?.activate(cx)
     }
 
     /// Information about the running audio stream
@@ -762,6 +940,7 @@ fn start_input_stream(
     config: &CpalInputConfig,
     output_sample_rate: cpal::SampleRate,
     err_to_cx_tx: mpsc::Sender<IoStreamError>,
+    name: &Mutex<Option<String>>,
 ) -> Result<StartInputStreamResult, StartStreamError> {
     let host = if let Some(host_id) = config.host {
         match cpal::host_from_id(host_id) {
@@ -810,15 +989,12 @@ fn start_input_stream(
     if in_device.is_none() {
         if let Some(default_device) = host.default_input_device() {
             in_device = Some(default_device);
-        } else if config.fail_on_no_input {
-            return Err(StartStreamError::DefaultInputDeviceNotFound);
         } else {
-            #[cfg(any(feature = "log", feature = "tracing"))]
-            warn!("No default audio input device found. Input stream will not be started.");
-            return Ok(StartInputStreamResult::NotStarted);
+            return Err(StartStreamError::DefaultInputDeviceNotFound);
         }
     }
     let in_device = in_device.unwrap();
+    *name.lock().unwrap() = device_name(&in_device);
 
     let in_device_id = match in_device.id() {
         Ok(id) => Some(id),
@@ -863,18 +1039,9 @@ fn start_input_stream(
 
     #[cfg(not(feature = "resample_inputs"))]
     if sample_rate != output_sample_rate {
-        if config.fail_on_no_input {
-            return Err(StartStreamError::CouldNotMatchSampleRate(
-                output_sample_rate,
-            ));
-        } else {
-            #[cfg(any(feature = "log", feature = "tracing"))]
-            warn!(
-                "Could not use output sample rate {} for the input sample rate. Input stream will not be started",
-                output_sample_rate
-            );
-            return Ok(StartInputStreamResult::NotStarted);
-        }
+        return Err(StartStreamError::CouldNotMatchSampleRate(
+            output_sample_rate,
+        ));
     }
 
     let num_in_channels = default_config.channels() as usize;
@@ -960,7 +1127,7 @@ fn start_input_stream(
                             ))]
                             is_alsa
                         ),
-                        Some(BUILD_STREAM_TIMEOUT),
+                        Some(START_TIMEOUT),
                     )
                 },)*
                 // A format with no arm here (DSD, or one cpal grows later) is the device's
@@ -995,7 +1162,7 @@ fn start_input_stream(
                 ))]
                 is_alsa,
             ),
-            Some(BUILD_STREAM_TIMEOUT),
+            Some(START_TIMEOUT),
         )
     } else {
         build_input_stream!(
@@ -1014,21 +1181,7 @@ fn start_input_stream(
         )
     };
 
-    let stream_handle = match stream_handle {
-        Ok(s) => s,
-        Err(e) => {
-            if config.fail_on_no_input {
-                return Err(StartStreamError::BuildStreamError(e));
-            } else {
-                #[cfg(any(feature = "log", feature = "tracing"))]
-                error!(
-                    "Failed to build input audio stream, input stream will not be started. {}",
-                    e
-                );
-                return Ok(StartInputStreamResult::NotStarted);
-            }
-        }
-    };
+    let stream_handle = stream_handle.map_err(StartStreamError::BuildStreamError)?;
 
     if let Err(e) = stream_handle.play() {
         if let cpal::ErrorKind::RealtimeDenied = e.kind() {
@@ -1036,15 +1189,8 @@ fn start_input_stream(
             warn!(
                 "Failed to get realtime priority for input audio thread. This may increase latency and/or audio glitches"
             );
-        } else if config.fail_on_no_input {
-            return Err(StartStreamError::PlayStreamError(e));
         } else {
-            #[cfg(any(feature = "log", feature = "tracing"))]
-            error!(
-                "Failed to start input audio stream, input stream will not be started. {}",
-                e
-            );
-            return Ok(StartInputStreamResult::NotStarted);
+            return Err(StartStreamError::PlayStreamError(e));
         }
     }
 
@@ -1089,6 +1235,31 @@ impl Drop for InputCallback {
             .send(IoStreamError::Input(cpal::Error::new(
                 cpal::ErrorKind::StreamInvalidated,
             )));
+    }
+}
+
+/// The output's callback before and after it has a processor: silence, then the graph.
+struct WaitingOutput {
+    waiting: mpsc::Receiver<OutputCallback>,
+    playing: Option<OutputCallback>,
+    output_stream_running: Arc<AtomicBool>,
+}
+
+impl WaitingOutput {
+    fn callback(&mut self, output: &mut [f32], info: &cpal::OutputCallbackInfo) {
+        if self.playing.is_none() {
+            self.playing = self.waiting.try_recv().ok();
+        }
+        match &mut self.playing {
+            Some(playing) => playing.callback(output, info),
+            None => output.fill(0.0),
+        }
+    }
+}
+
+impl Drop for WaitingOutput {
+    fn drop(&mut self) {
+        self.output_stream_running.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1398,7 +1569,7 @@ pub enum StartStreamError {
     InputDeviceNotFound(String),
     #[error("The requested audio output device was not found: {0}")]
     OutputDeviceNotFound(String),
-    #[error("Failed to get default input output device")]
+    #[error("there is no input device")]
     DefaultInputDeviceNotFound,
     #[error("Failed to get default audio output device")]
     DefaultOutputDeviceNotFound,
@@ -1408,6 +1579,30 @@ pub enum StartStreamError {
     BuildStreamError(cpal::Error),
     #[error("Failed to play audio stream: {0}")]
     PlayStreamError(cpal::Error),
+
+    /// The device was still not running after this long.
+    #[error("it did not start within {} s", .0.as_secs())]
+    NotAnswering(Duration),
+    /// The thread that opened the device panicked.
+    #[error("opening it panicked")]
+    StartPanicked,
+    /// The output stopped between being opened and being given its processor.
+    #[error("The audio output stopped as it started")]
+    StoppedBeforeActivation,
+    /// The input device could not be opened or started.
+    #[error("audio input device {}: {error}", device.as_deref().unwrap_or("(unknown)"))]
+    Input {
+        /// The device's name, once it is known.
+        device: Option<String>,
+        error: Box<StartStreamError>,
+    },
+    /// The output device could not be opened or started.
+    #[error("audio output device {}: {error}", device.as_deref().unwrap_or("(unknown)"))]
+    Output {
+        /// The device's name, once it is known.
+        device: Option<String>,
+        error: Box<StartStreamError>,
+    },
 
     #[cfg(not(feature = "resample_inputs"))]
     #[error("Not able to use a sample rate of {0} for the input audio device")]
@@ -1438,4 +1633,66 @@ fn scratch_vec(len: usize) -> Vec<f32> {
     v.reserve_exact(len);
     v.resize(len, 0.0f32);
     v
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// Asserts that a device that never starts is given up after the timeout and named, and that
+    /// one that starts too late is closed, not left running with nobody to stop it.
+    #[test]
+    fn a_device_that_does_not_start_is_given_up() {
+        struct Stream(mpsc::Sender<()>);
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let timeout = Duration::from_millis(50);
+        let (start, started) = mpsc::channel::<()>();
+        let (closed_tx, closed) = mpsc::channel();
+        let began = std::time::Instant::now();
+        let result = within(timeout, move |name| {
+            *name.lock().unwrap() = Some("Webcam".to_string());
+            started.recv().unwrap();
+            Ok(Stream(closed_tx))
+        });
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let Err((device, error)) = result else {
+            panic!("a device that has not started is not a stream");
+        };
+        assert!(matches!(error, StartStreamError::NotAnswering(t) if t == timeout));
+        let error = StartStreamError::Input {
+            device,
+            error: Box::new(StartStreamError::NotAnswering(START_TIMEOUT)),
+        };
+        assert_eq!(
+            error.to_string(),
+            "audio input device Webcam: it did not start within 2 s"
+        );
+
+        start.send(()).unwrap();
+        closed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the late stream is closed");
+    }
+
+    /// Asserts that a device that answers in time is what it answered, an error included.
+    #[test]
+    fn a_device_that_answers_is_waited_for_no_longer() {
+        let timeout = Duration::from_secs(60);
+        assert_eq!(within(timeout, |_| Ok(7)).ok(), Some(7));
+        assert!(matches!(
+            within::<()>(timeout, |_| Err(
+                StartStreamError::DefaultInputDeviceNotFound
+            )),
+            Err((None, StartStreamError::DefaultInputDeviceNotFound))
+        ));
+        assert!(matches!(
+            within::<()>(timeout, |_| panic!("a driver's bug")),
+            Err((None, StartStreamError::StartPanicked))
+        ));
+    }
 }
