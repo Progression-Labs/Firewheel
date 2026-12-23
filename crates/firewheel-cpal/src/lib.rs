@@ -707,12 +707,21 @@ fn within<T: Send + 'static>(
     timeout: Duration,
     start: impl FnOnce(&Attempt) -> Result<T, StartStreamError> + Send + 'static,
 ) -> Result<T, (Option<String>, StartStreamError)> {
+    until(timeout, |answer| answer.recv_timeout(timeout), start)
+}
+
+/// What [`within`] does, with `wait` saying when the wait for the answer is over.
+fn until<T: Send + 'static>(
+    timeout: Duration,
+    wait: impl FnOnce(&Answer<T>) -> Result<Result<T, StartStreamError>, mpsc::RecvTimeoutError>,
+    start: impl FnOnce(&Attempt) -> Result<T, StartStreamError> + Send + 'static,
+) -> Result<T, (Option<String>, StartStreamError)> {
     let attempt = Attempt(Arc::default());
 
     // There is one thread on the web, and its audio API does not wait.
     #[cfg(target_arch = "wasm32")]
     let started = {
-        let _ = timeout;
+        let _ = wait;
         Some(start(&attempt))
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -726,7 +735,7 @@ fn within<T: Send + 'static>(
             drop(running);
             let _ = tx.send(started);
         });
-        match rx.recv_timeout(timeout) {
+        match wait(&rx) {
             Ok(started) => Some(started),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 attempt.give_up();
@@ -740,6 +749,9 @@ fn within<T: Send + 'static>(
         .unwrap_or(Err(StartStreamError::NotAnswering(timeout)))
         .map_err(|error| (attempt.0.lock().unwrap().name.clone(), error))
 }
+
+/// Where an attempt's outcome arrives.
+type Answer<T> = mpsc::Receiver<Result<T, StartStreamError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -808,9 +820,13 @@ impl Drop for Running {
 }
 
 /// Lets the devices that did not answer be opened again, though an earlier attempt at one still
-/// waits: for when someone asks for them, since a device plugged out and in again answers a new
-/// stream and never the old one. Each such device that still does not answer keeps one more
-/// thread.
+/// waits: for when a person chooses a device or asks to try again. Each such device that still does
+/// not answer keeps one more thread.
+///
+/// Without it a device is opened again only once its earlier attempt has ended, which it does when
+/// the device answers after all or the sound system gives the stream up. That goes for an output
+/// too: a hung one comes back by itself on the next try after that, but one plugged out and in again
+/// answers a new stream and never the old one, and a person has to ask.
 pub fn retry_unanswered() {
     UNANSWERED.lock().unwrap().clear();
 }
@@ -1735,8 +1751,54 @@ fn scratch_vec(len: usize) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    /// Asserts that a device that never starts is given up after the timeout and named, and that
-    /// one that starts too late is closed, not left running with nobody to stop it.
+    /// A device that takes a stream and answers when it is told to.
+    struct Stuck {
+        opened: mpsc::Receiver<()>,
+        answer: mpsc::Sender<()>,
+        device: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl Stuck {
+        fn new() -> Self {
+            let (opened_tx, opened) = mpsc::channel();
+            let (answer, answer_rx) = mpsc::channel();
+            Self {
+                opened,
+                answer,
+                device: Some((opened_tx, answer_rx)),
+            }
+        }
+
+        /// Opens it for `side` as `name`, giving it up once it has been opened, however long that
+        /// takes. What it answers late is `stream`.
+        fn open<T: Send + 'static>(
+            &mut self,
+            side: Side,
+            id: Option<DeviceId>,
+            stream: T,
+        ) -> Result<T, (Option<String>, StartStreamError)> {
+            let (opened, answer) = self.device.take().expect("opened once");
+            until(
+                START_TIMEOUT,
+                |_| {
+                    self.opened.recv().unwrap();
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                },
+                move |attempt| {
+                    attempt.on(side, Some("Webcam".to_string()), id)?;
+                    opened.send(()).unwrap();
+                    let _ = answer.recv();
+                    Ok(stream)
+                },
+            )
+        }
+    }
+
+    /// Long enough for any machine.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Asserts that a device that never starts is given up and named, and that one that starts too
+    /// late is closed, not left running with nobody to stop it.
     #[test]
     fn a_device_that_does_not_start_is_given_up() {
         struct Stream(mpsc::Sender<()>);
@@ -1746,33 +1808,35 @@ mod tests {
             }
         }
 
-        let timeout = Duration::from_millis(50);
-        let (start, started) = mpsc::channel::<()>();
         let (closed_tx, closed) = mpsc::channel();
-        let began = std::time::Instant::now();
-        let result = within(timeout, move |attempt| {
-            attempt.on(Side::Input, Some("Webcam".to_string()), None)?;
-            started.recv().unwrap();
-            Ok(Stream(closed_tx))
-        });
-        assert!(began.elapsed() < Duration::from_secs(5));
-        let Err((device, error)) = result else {
+        let mut webcam = Stuck::new();
+        let Err((device, error)) = webcam.open(Side::Input, None, Stream(closed_tx)) else {
             panic!("a device that has not started is not a stream");
         };
-        assert!(matches!(error, StartStreamError::NotAnswering(t) if t == timeout));
         let error = StartStreamError::Input {
             device,
-            error: Box::new(StartStreamError::NotAnswering(START_TIMEOUT)),
+            error: Box::new(error),
         };
         assert_eq!(
             error.to_string(),
             "audio input device Webcam: it did not start within 5 s"
         );
+        assert!(closed.try_recv().is_err(), "it still waits");
 
-        start.send(()).unwrap();
+        webcam.answer.send(()).unwrap();
         closed
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(PATIENCE)
             .expect("the late stream is closed");
+
+        // The clock gives up too.
+        let (never, waits) = mpsc::channel::<()>();
+        let timeout = Duration::from_millis(1);
+        let result = within(timeout, move |_| {
+            let _ = waits.recv();
+            Ok(())
+        });
+        assert!(matches!(result, Err((_, StartStreamError::NotAnswering(t))) if t == timeout));
+        drop(never);
     }
 
     /// Asserts that trying a device again while an earlier attempt still waits for it opens
@@ -1780,65 +1844,51 @@ mod tests {
     /// someone asks.
     #[test]
     fn a_device_that_still_does_not_answer_is_not_opened_again() {
-        use std::sync::atomic::AtomicUsize;
-
-        let device = |name| DeviceId::new(cpal::ALL_HOSTS[0], name);
-        let opened = Arc::new(AtomicUsize::new(0));
-        let (stuck, gate) = {
-            let (tx, rx) = mpsc::channel::<()>();
-            (tx, Arc::new(Mutex::new(rx)))
-        };
-        // Its thread is waited for here, so that the end of one is seen.
-        let (ended_tx, ended) = mpsc::channel();
-        let open = |side, name, timeout| {
-            let (opened, gate, ended) = (opened.clone(), gate.clone(), ended_tx.clone());
-            let result = within(timeout, move |attempt| {
-                attempt.on(side, Some("Webcam".to_string()), Some(device(name)))?;
-                opened.fetch_add(1, Ordering::Relaxed);
-                let _ = gate.lock().unwrap().recv();
-                let _ = ended.send(());
-                Ok(())
+        let device = |name| Some(DeviceId::new(cpal::ALL_HOSTS[0], name));
+        // Whether a device that works is opened, or refused for an earlier attempt.
+        let opens = |side, id: Option<DeviceId>| {
+            let result = within(PATIENCE, move |attempt| {
+                attempt.on(side, Some("Webcam".to_string()), id)
             });
-            assert!(!matches!(&result, Err((name, _)) if name.as_deref() != Some("Webcam")));
-            result.map_err(|(_, error)| error)
+            match result {
+                Ok(()) => true,
+                Err((name, StartStreamError::NotAnswering(START_TIMEOUT))) => {
+                    assert_eq!(name.as_deref(), Some("Webcam"));
+                    false
+                }
+                Err((_, error)) => panic!("{error}"),
+            }
         };
-        let (short, long) = (Duration::from_millis(50), Duration::from_secs(60));
-        let refused = |result| matches!(result, Err(StartStreamError::NotAnswering(_)));
+        let webcam = || device("stuck webcam");
 
-        assert!(refused(open(Side::Input, "stuck webcam", short)));
+        let mut stuck = Stuck::new();
+        assert!(stuck.open(Side::Input, webcam(), ()).is_err());
         for _ in 0..100 {
-            assert!(refused(open(Side::Input, "stuck webcam", long)));
+            assert!(!opens(Side::Input, webcam()), "one attempt waits");
         }
-        assert_eq!(opened.load(Ordering::Relaxed), 1, "one attempt waits");
-
-        // The one that waited ends: the device is opened again.
-        stuck.send(()).unwrap();
-        ended.recv_timeout(long).unwrap();
-        while UNANSWERED.lock().unwrap().iter().any(|attempt| {
-            attempt.lock().unwrap().device == Some((Side::Input, device("stuck webcam")))
-        }) {
-            std::thread::yield_now();
-        }
-        stuck.send(()).unwrap();
-        assert!(open(Side::Input, "stuck webcam", long).is_ok());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-
-        // Someone asks while it waits again.
-        assert!(refused(open(Side::Input, "stuck webcam", short)));
-        retry_unanswered();
-        assert!(refused(open(Side::Input, "stuck webcam", short)));
-        assert_eq!(opened.load(Ordering::Relaxed), 4);
-
         // Another device, and the same one's other side, are not it.
-        drop(stuck);
-        assert!(open(Side::Input, "headset", long).is_ok());
-        assert!(open(Side::Output, "stuck webcam", long).is_ok());
+        assert!(opens(Side::Input, device("headset")));
+        assert!(opens(Side::Output, webcam()));
+
+        // The one that waited ends: the device is opened again, with nobody asking.
+        stuck.answer.send(()).unwrap();
+        let start = Instant::now();
+        while !opens(Side::Input, webcam()) {
+            assert!(start.elapsed() < PATIENCE, "still refused");
+        }
+
+        // Someone asks while one waits.
+        let mut stuck = Stuck::new();
+        assert!(stuck.open(Side::Input, webcam(), ()).is_err());
+        assert!(!opens(Side::Input, webcam()));
+        retry_unanswered();
+        assert!(opens(Side::Input, webcam()));
     }
 
     /// Asserts that a device that answers in time is what it answered, an error included.
     #[test]
     fn a_device_that_answers_is_waited_for_no_longer() {
-        let timeout = Duration::from_secs(60);
+        let timeout = PATIENCE;
         assert_eq!(within(timeout, |_| Ok(7)).ok(), Some(7));
         assert!(matches!(
             within::<()>(timeout, |_| Err(
