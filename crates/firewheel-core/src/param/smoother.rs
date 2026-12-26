@@ -130,13 +130,16 @@ impl SmoothedParam {
     }
 
     pub fn set_smooth_seconds(&mut self, seconds: f32, sample_rate: NonZeroU32) {
-        self.coeff = SmoothingFilterCoeff::new(sample_rate, seconds);
         self.smooth_secs = seconds;
+        self.update_sample_rate(sample_rate);
     }
 
     /// Update the sample rate.
     pub fn update_sample_rate(&mut self, sample_rate: NonZeroU32) {
         self.coeff = SmoothingFilterCoeff::new(sample_rate, self.smooth_secs);
+        // `target_times_a` is of the coefficients it was made with: with the old one the filter
+        // settles at the target times the old and new coefficients' ratio.
+        self.set_value(self.target_value);
     }
 }
 
@@ -235,5 +238,49 @@ impl SmoothedParamBuffer {
             self.buffer
                 .resize(max_block_frames, self.smoother.target_value());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
+
+    /// Where `param` is after ten of `secs`.
+    fn settled(mut param: SmoothedParam, secs: f32) -> f32 {
+        for _ in 0..(10.0 * secs * RATE.get() as f32) as usize {
+            param.next_smoothed();
+        }
+        param.next_smoothed()
+    }
+
+    fn param(smooth_seconds: f32) -> SmoothedParam {
+        let config = SmootherConfig {
+            smooth_seconds,
+            ..Default::default()
+        };
+        SmoothedParam::new(1.0, config, RATE)
+    }
+
+    /// A node's patches come a field at a time: a new value, then how long it takes to get there.
+    #[test]
+    fn a_value_is_reached_when_its_smoothing_changes_after_it() {
+        for (before, after) in [(3.0, 0.6), (0.023, 0.6)] {
+            let mut param = param(before);
+            param.set_value(0.5);
+            param.set_smooth_seconds(after, RATE);
+            let at = settled(param, after);
+            assert!((at - 0.5).abs() < 0.005, "{before} -> {after} s: {at}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_reached_at_a_new_sample_rate() {
+        let mut param = param(0.1);
+        param.set_value(0.5);
+        param.update_sample_rate(NonZeroU32::new(16_000).unwrap());
+        let at = settled(param, 0.1);
+        assert!((at - 0.5).abs() < 0.005, "{at}");
     }
 }
